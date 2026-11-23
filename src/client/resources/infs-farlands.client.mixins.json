@@ -3,6 +3,8 @@
   "package": "com.inf.farlands.client.mixin",
   "compatibilityLevel": "JAVA_25",
   "client": [
+    "attribute.EnvironmentAttributeProbeMixin",
+    "attribute.SpatialAttributeInterpolatorMixin",
     "chat.ChatScreenMixin",
     "debug.DebugEntryBiomeMixin",
     "debug.DebugEntryChunkGenerationMixin",

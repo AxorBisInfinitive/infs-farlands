@@ -50,6 +50,46 @@ public class SimulationConfig {
             .build();
     public static final boolean nanStaticOverlay;
 
+    /**
+     * 天空闪烁开关，默认开启。
+     *
+     * <p>
+     * 开着时天空色按 1.21.x 的算式走，那条算式在极端坐标上会损坏并频闪；关掉时走 26.1.2 的口径。
+     *
+     * <p>
+     * 与其他条目同一口径：只在 {@link Config#init()} 读一次，改值需重启。
+     */
+    public static final ConfigEntry<Boolean> ENABLE_SKY_FLICKER = CONFIG.setBoolean("enableSkyFlicker")
+            .comment("en_us", "Enable sky flicker")
+            .comment("zh_cn", "是否启用天空闪烁")
+            .define(true)
+            .build();
+    public static final boolean enableSkyFlicker;
+
+    /**
+     * 是否按帧取群系颜色，默认开启。
+     *
+     * <p>
+     * 开着时每帧用当帧相机位置重采一次 216 个群系样本，并丢掉 {@code EnvironmentAttributeProbe} 的 tick 缓存，于是
+     * 群系那一层的取色逐帧更新。关掉时退回按 tick 采样，帧内由 {@code partialTickLerp} 在两个 tick 的值之间插值。
+     *
+     * <p>
+     * 它管的是取色的节奏，不是算式：算式由 {@link #ENABLE_SKY_FLICKER} 决定，那条开关决定混合时做不做除法。
+     *
+     * <p>
+     * 样本存在所有空间插值属性共用的那张插值器上，所以本开关同时改变雾色、云色、水下雾色等属性的取色节奏。
+     *
+     * <p>
+     * 与其他条目同一口径：只在 {@link Config#init()} 读一次，改值需重启。
+     */
+    public static final ConfigEntry<Boolean> ENABLE_PER_FRAME_BIOME_COLOR =
+            CONFIG.setBoolean("enablePerFrameBiomeColor")
+                    .comment("en_us", "Sample biome colour per frame instead of per tick")
+                    .comment("zh_cn", "是否按帧取群系颜色")
+                    .define(true)
+                    .build();
+    public static final boolean enablePerFrameBiomeColor;
+
     /** 打开的 ssa 文件缓存上限。 */
     public static final ConfigEntry<Integer> SSA_CACHE_LIMIT = CONFIG.setInt("ssaCacheLimit")
             .comment("en_us", "Maximum number of open ssa files kept in cache")
@@ -89,6 +129,8 @@ public class SimulationConfig {
         CONFIG.init();
         enableSimulation = ENABLE_SIMULATION.get();
         nanStaticOverlay = NAN_STATIC_OVERLAY.get();
+        enableSkyFlicker = ENABLE_SKY_FLICKER.get();
+        enablePerFrameBiomeColor = ENABLE_PER_FRAME_BIOME_COLOR.get();
         ssaCacheLimit = SSA_CACHE_LIMIT.get();
         ssaPersistInterval = SSA_PERSIST_INTERVAL.get();
         meshWorkerThreads = MESH_WORKER_THREADS.get();
