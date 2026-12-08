@@ -12,6 +12,10 @@ import com.inf.farlands.simulation.int1024.SimulationTerrainSystem;
 import com.inf.farlands.simulation.int1024.noise.Aquifer;
 import com.inf.farlands.simulation.int1024.noise.CellSampler;
 import com.inf.farlands.simulation.int1024.noise.Density;
+import com.inf.farlands.simulation.int1024.noise.ExPrecisionCellSampler;
+import com.inf.farlands.simulation.int1024.noise.ExPrecisionDensity;
+import com.inf.farlands.simulation.int1024.noise.ExPrecisionInterpolatedDensity;
+import com.inf.farlands.simulation.int1024.noise.ExPrecisionSampler;
 import com.inf.farlands.simulation.int1024.noise.FluidPicker;
 import com.inf.farlands.simulation.int1024.noise.InterpolatedDensity;
 import com.inf.farlands.simulation.int1024.noise.Router;
@@ -19,10 +23,12 @@ import com.inf.farlands.simulation.int1024.noise.Sampler;
 import com.inf.farlands.simulation.int1024.noise.Settings;
 import com.inf.farlands.simulation.int1024.noise.instance.Aquifers;
 import com.inf.farlands.simulation.int1024.noise.instance.FluidPickers;
+import com.inf.farlands.simulation.int1024.util.ExPrecisionSink;
 import com.inf.farlands.simulation.int1024.util.SectionBox;
 import com.inf.farlands.simulation.int1024.util.Sink;
 import com.inf.farlands.simulation.model.SimulationSectionData;
 import com.inf.farlands.simulation.model.SimulationSectionKey;
+import love.crysh.long2.binaries.binary1280.Binary1280;
 import love.crysh.long2.ints.Int1024;
 
 import net.minecraft.core.Holder;
@@ -92,9 +98,20 @@ public abstract class AbstractSimulationFiller implements SimulationFiller {
         }
         BlockState fallback = system.defaultBlock(settings);
         SectionBox box = SectionBox.ofSection(key.x(), key.y(), key.z());
-        SectionSink sink = new SectionSink(data.section, aquifer, fallback);
         int cellWidth = settings.cellWidth();
         int cellHeight = settings.cellHeight();
+        // 精确支先认领：一个密度可以同时实现两个标记，判据顺序是精确、旧插值、旧逐块。
+        // 插在这里而不是 SectionSink 之后，是为了不给精确支白建一个 double sink。
+        if (density instanceof ExPrecisionDensity exact) {
+            ExPrecisionSink precisionSink = new SectionExPrecisionSink(data.section, aquifer, fallback);
+            if (exact instanceof ExPrecisionInterpolatedDensity && ExPrecisionCellSampler.supports(cellWidth, cellHeight)) {
+                ExPrecisionCellSampler.forEach(exact, box, cellWidth, cellHeight, precisionSink);
+            } else {
+                ExPrecisionSampler.forEach(exact, box, precisionSink);
+            }
+            return;
+        }
+        SectionSink sink = new SectionSink(data.section, aquifer, fallback);
         if (density instanceof InterpolatedDensity && CellSampler.supports(cellWidth, cellHeight)) {
             CellSampler.forEach(density, box, cellWidth, cellHeight, sink);
         } else {
@@ -163,6 +180,45 @@ public abstract class AbstractSimulationFiller implements SimulationFiller {
         @Override
         public void accept(Int1024 x, Int1024 y, Int1024 z, double value) {
             BlockState state = this.aquifer.computeSubstance(x, y, z, value);
+            if (state == null) {
+                state = this.fallback;
+            }
+            if (state.isAir()) {
+                return;
+            }
+            this.section.setBlockState(x.and(LOCAL_MASK).toInt(), y.and(LOCAL_MASK).toInt(),
+                    z.and(LOCAL_MASK).toInt(), state, false);
+        }
+    }
+
+    /**
+     * 精确链的一格落点。与 {@link SectionSink} 同形，唯一的差别是值以 1280 位进来。
+     *
+     * <p>
+     * 含水层判据仍是符号，而 {@code Binary1280.toDouble()} 溢出成 {@code ±Infinity} 仍保号，所以这里转一次 double
+     * 就够，不必给 {@link Aquifer} 加精确重载。等哪天有含水层要做比符号更多的事，例如比较两条密度或按梯度求液位，
+     * 那时再补重载。
+     *
+     * <p>
+     * 这是整条精确链上唯一的降精度点。
+     */
+    private static final class SectionExPrecisionSink implements ExPrecisionSink {
+
+        private final LevelChunkSection section;
+
+        private final Aquifer aquifer;
+
+        private final BlockState fallback;
+
+        SectionExPrecisionSink(LevelChunkSection section, Aquifer aquifer, BlockState fallback) {
+            this.section = section;
+            this.aquifer = aquifer;
+            this.fallback = fallback;
+        }
+
+        @Override
+        public void accept(Int1024 x, Int1024 y, Int1024 z, Binary1280 value) {
+            BlockState state = this.aquifer.computeSubstance(x, y, z, value.toDouble());
             if (state == null) {
                 state = this.fallback;
             }
