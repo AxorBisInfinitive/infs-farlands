@@ -228,5 +228,36 @@ public abstract class AbstractSimulationFiller implements SimulationFiller {
             this.section.setBlockState(x.and(LOCAL_MASK).toInt(), y.and(LOCAL_MASK).toInt(),
                     z.and(LOCAL_MASK).toInt(), state, false);
         }
+
+        /**
+         * 整格同号时的批量落点。仍按体素问含水层，只是传的密度换成符号相同的代表值，省掉整格的插值。
+         *
+         * <p>
+         * 代表值取正一或负一，不用极值：含水层将来若对密度做算术，极值会放大误差，正负一不会。判据仍然只靠符号。
+         */
+        @Override
+        public boolean acceptCell(Int1024 originX, Int1024 originY, Int1024 originZ, int cellWidth, int cellHeight,
+                boolean solid) {
+            double representative = solid ? 1.0 : -1.0;
+            for (int ly = 0; ly < cellHeight; ly++) {
+                Int1024 y = originY.add(Int1024.of((long) ly));
+                for (int lx = 0; lx < cellWidth; lx++) {
+                    Int1024 x = originX.add(Int1024.of((long) lx));
+                    for (int lz = 0; lz < cellWidth; lz++) {
+                        Int1024 z = originZ.add(Int1024.of((long) lz));
+                        BlockState state = this.aquifer.computeSubstance(x, y, z, representative);
+                        if (state == null) {
+                            state = this.fallback;
+                        }
+                        if (state.isAir()) {
+                            continue;
+                        }
+                        this.section.setBlockState(x.and(LOCAL_MASK).toInt(), y.and(LOCAL_MASK).toInt(),
+                                z.and(LOCAL_MASK).toInt(), state, false);
+                    }
+                }
+            }
+            return true;
+        }
     }
 }
