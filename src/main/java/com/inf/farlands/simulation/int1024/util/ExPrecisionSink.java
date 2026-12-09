@@ -18,6 +18,11 @@ public interface ExPrecisionSink {
 
     void accept(Int1024 x, Int1024 y, Int1024 z, Binary1280 value);
 
+    /** 每个体素都需要精确密度时返回真，直接求角点和插值。 */
+    default boolean requiresExactValues() {
+        return false;
+    }
+
     /**
      * 一格的落点，材料已由判据定下，手上没有真实密度。
      *

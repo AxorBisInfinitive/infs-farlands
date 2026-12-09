@@ -93,6 +93,11 @@ public final class ExPrecisionCellSampler {
     /** 每格最多几轮「读区间、判一次、推进一次」。用尽即走完整路径。 */
     private static final int CERTIFY_ROUNDS = 5;
 
+    private static final CellFractions[] CELL_FRACTIONS = prepareCellFractions();
+
+    private record CellFractions(Binary1280[] values, Binary1280 inverse) {
+    }
+
     /** 临时读数，用完删除：每多少段打一行累计量。 */
     private static final long REPORT_EVERY = 64L;
 
@@ -130,46 +135,147 @@ public final class ExPrecisionCellSampler {
     /** 求满一段：先按密度声明的能力选路径，再逐格插值交给 sink。 */
     public static void forEach(ExPrecisionDensity density, SectionBox box, int cellWidth, int cellHeight,
             ExPrecisionSink sink) {
+        farlands$forEach(density, box, cellWidth, cellHeight, sink, sink.requiresExactValues());
+    }
+
+    /** 逐体素交付精确密度，绕过材料掩码与认证。角点和插值的舍入顺序与通常路径相同。 */
+    public static void forEachExact(ExPrecisionDensity density, SectionBox box, int cellWidth, int cellHeight,
+            ExPrecisionSink sink) {
+        farlands$forEach(density, box, cellWidth, cellHeight, sink, true);
+    }
+
+    private static void farlands$forEach(ExPrecisionDensity density, SectionBox box, int cellWidth, int cellHeight,
+            ExPrecisionSink sink, boolean exactOnly) {
         int cornersX = SECTION_SIZE / cellWidth + 1;
         int cornersY = SECTION_SIZE / cellHeight + 1;
         int cornersZ = cornersX;
-        Binary1280[] widthFractions = fractions(cellWidth);
-        Binary1280[] heightFractions = fractions(cellHeight);
-        Binary1280 inverseWidth = Binary1280.ONE.divide(Binary1280.of((long) cellWidth));
-        // 四档顺序固定：掩码、会话、可分解、全角点。后者三者都保留，任何一档可单独关掉做对照。
-        if (density instanceof ExPrecisionMaskDensity masked
-                && farlands$masked(masked, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
-                        widthFractions, heightFractions, inverseWidth, sink)) {
-            return;
+        CellFractions widthGrid = cellFractions(cellWidth);
+        Binary1280[] widthFractions = widthGrid.values();
+        Binary1280[] heightFractions = cellFractions(cellHeight).values();
+        Binary1280 inverseWidth = widthGrid.inverse();
+        if (!exactOnly) {
+            if (density instanceof ExPrecisionMaskDensity masked
+                    && farlands$masked(masked, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
+                            widthFractions, heightFractions, inverseWidth, sink)) {
+                return;
+            }
+            if (density instanceof ExPrecisionSectionDensity provider
+                    && farlands$certified(provider, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
+                            widthFractions, heightFractions, inverseWidth, sink)) {
+                return;
+            }
+            if (density instanceof ExPrecisionSeparableDensity separable) {
+                farlands$separated(separable, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
+                        widthFractions, heightFractions, inverseWidth, sink);
+                return;
+            }
         }
-        if (density instanceof ExPrecisionSectionDensity provider
-                && farlands$certified(provider, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
-                        widthFractions, heightFractions, inverseWidth, sink)) {
-            return;
+        Binary1280[] corners = farlands$exactCorners(density, box, cellWidth, cellHeight, cornersX, cornersY,
+                exactOnly);
+        farlands$fillExact(corners, box, cellWidth, cellHeight, cornersX, cornersY, sink, widthFractions,
+                heightFractions, inverseWidth);
+    }
+
+    private static Binary1280[] farlands$exactCorners(ExPrecisionDensity density, SectionBox box, int cellWidth,
+            int cellHeight, int cornersX, int cornersY, boolean useProviders) {
+        Binary1280[] corners = new Binary1280[cornersX * cornersY * cornersX];
+        if (useProviders && density instanceof ExPrecisionSectionDensity provider) {
+            ExPrecisionSectionSession session = provider.openSession(box.originX(), box.originY(), box.originZ(),
+                    cellWidth, cellHeight);
+            if (session != null) {
+                for (int slot = 0; slot < corners.length; slot++) {
+                    corners[slot] = session.exact(slot);
+                }
+                return corners;
+            }
         }
-        if (density instanceof ExPrecisionSeparableDensity separable) {
-            farlands$separated(separable, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
-                    widthFractions, heightFractions, inverseWidth, sink);
-            return;
-        }
-        Binary1280[] corners = new Binary1280[cornersX * cornersY * cornersZ];
+        ExPrecisionSeparableDensity separable = useProviders && density instanceof ExPrecisionSeparableDensity split
+                ? split : null;
+        Binary1280[] horizontal = separable == null ? null : new Binary1280[cornersX * cornersX];
         for (int i = 0; i < cornersX; i++) {
             Int1024 x = box.originX().add(Int1024.of((long) i * cellWidth));
             for (int j = 0; j < cornersY; j++) {
                 Int1024 y = box.originY().add(Int1024.of((long) j * cellHeight));
-                for (int k = 0; k < cornersZ; k++) {
+                for (int k = 0; k < cornersX; k++) {
                     Int1024 z = box.originZ().add(Int1024.of((long) k * cellWidth));
-                    corners[(i * cornersY + j) * cornersZ + k] = density.computeExact(x, y, z);
+                    int slot = (i * cornersY + j) * cornersX + k;
+                    if (separable == null) {
+                        corners[slot] = density.computeExact(x, y, z);
+                    } else {
+                        Binary1280 remaining = separable.computeRemaining(x, y, z);
+                        int xzSlot = i * cornersX + k;
+                        Binary1280 part = horizontal[xzSlot];
+                        if (part == null) {
+                            part = separable.computeSeparable(x, z);
+                            horizontal[xzSlot] = part;
+                        }
+                        corners[slot] = separable.combine(remaining, part, y);
+                    }
                 }
             }
         }
-        int cellsX = SECTION_SIZE / cellWidth;
-        int cellsY = SECTION_SIZE / cellHeight;
+        return corners;
+    }
+
+    private static void farlands$fillExact(Binary1280[] corners, SectionBox box, int cellWidth, int cellHeight,
+            int cornersX, int cornersY, ExPrecisionSink sink, Binary1280[] widthFractions,
+            Binary1280[] heightFractions, Binary1280 inverseWidth) {
+        int cellsX = cornersX - 1;
+        int cellsY = cornersY - 1;
+        // 单列时没有相邻水平格可复用，直接写格。
+        Binary1280[] yValues = cellsX > 1 ? new Binary1280[cellHeight * cornersX * cornersX] : null;
+        Binary1280[] xValues = cellsX > 1 ? new Binary1280[cellHeight * SECTION_SIZE * cornersX] : null;
         for (int jc = 0; jc < cellsY; jc++) {
+            if (cellsX == 1) {
+                farlands$fillCell(corners, 0, jc, 0, cornersY, cornersX, cellWidth, cellHeight, box, sink,
+                        widthFractions, heightFractions, inverseWidth, null);
+                continue;
+            }
+            farlands$interpolateSlab(corners, cornersX, cornersY, jc, cellWidth, cellHeight,
+                    widthFractions, heightFractions, yValues, xValues);
             for (int kc = 0; kc < cellsX; kc++) {
                 for (int ic = 0; ic < cellsX; ic++) {
-                    farlands$fillCell(corners, ic, jc, kc, cornersY, cornersZ, cellWidth, cellHeight, box, sink,
-                            widthFractions, heightFractions, inverseWidth, null);
+                    int baseX = ic * cellWidth;
+                    int baseZ = kc * cellWidth;
+                    for (int ly = 0; ly < cellHeight; ly++) {
+                        int y = jc * cellHeight + ly;
+                        for (int lx = 0; lx < cellWidth; lx++) {
+                            int x = baseX + lx;
+                            int slot = (ly * SECTION_SIZE + x) * cornersX + kc;
+                            farlands$writeRow(xValues[slot], xValues[slot + 1], inverseWidth,
+                                    cellWidth, box, sink, x, y, baseZ, null);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 同一层相邻格共用 Y 边与 X 面，只缓存原式已经舍入的结果。 */
+    private static void farlands$interpolateSlab(Binary1280[] corners, int cornersX, int cornersY, int cellY,
+            int cellWidth, int cellHeight, Binary1280[] widthFractions, Binary1280[] heightFractions,
+            Binary1280[] yValues, Binary1280[] xValues) {
+        int yStride = cornersX * cornersX;
+        for (int i = 0; i < cornersX; i++) {
+            for (int k = 0; k < cornersX; k++) {
+                Binary1280 start = at(corners, i, cellY, k, cornersY, cornersX);
+                Binary1280 delta = at(corners, i, cellY + 1, k, cornersY, cornersX).subtract(start);
+                int slot = i * cornersX + k;
+                for (int ly = 0; ly < cellHeight; ly++) {
+                    yValues[ly * yStride + slot] = start.add(delta.multiply(heightFractions[ly]));
+                }
+            }
+        }
+        for (int ly = 0; ly < cellHeight; ly++) {
+            for (int i = 0; i < cornersX - 1; i++) {
+                for (int k = 0; k < cornersX; k++) {
+                    int edge = ly * yStride + i * cornersX + k;
+                    Binary1280 start = yValues[edge];
+                    Binary1280 delta = yValues[edge + cornersX].subtract(start);
+                    int face = (ly * SECTION_SIZE + i * cellWidth) * cornersX + k;
+                    for (int lx = 0; lx < cellWidth; lx++) {
+                        xValues[face + lx * cornersX] = start.add(delta.multiply(widthFractions[lx]));
+                    }
                 }
             }
         }
@@ -587,23 +693,30 @@ public final class ExPrecisionCellSampler {
             // X 级的两个差值只依赖本格与本 ly。
             Binary1280 deltaZ0 = valueXZ10.subtract(valueXZ00);
             Binary1280 deltaZ1 = valueXZ11.subtract(valueXZ01);
-            Int1024 y = box.y(baseY + ly);
             for (int lx = 0; lx < cellWidth; lx++) {
                 Binary1280 fx = widthFractions[lx];
                 Binary1280 valueZ0 = valueXZ00.add(deltaZ0.multiply(fx));
                 Binary1280 valueZ1 = valueXZ01.add(deltaZ1.multiply(fx));
-                Int1024 x = box.x(baseX + lx);
-                Binary1280 step = valueZ1.subtract(valueZ0).multiply(inverseWidth);
-                Binary1280 value = valueZ0;
-                for (int lz = 0; lz < cellWidth; lz++) {
-                    // decided 非空时只写未决体素；步长照样递推，否则后面的值会错。
-                    if (decided == null || !decided[((baseX + lx) << 8) | ((baseY + ly) << 4) | (baseZ + lz)]) {
-                        sink.accept(x, y, box.z(baseZ + lz), value);
-                    }
-                    if (lz != cellWidth - 1) {
-                        value = value.add(step);
-                    }
-                }
+                farlands$writeRow(valueZ0, valueZ1, inverseWidth, cellWidth, box, sink,
+                        baseX + lx, baseY + ly, baseZ, decided);
+            }
+        }
+    }
+
+    private static void farlands$writeRow(Binary1280 valueZ0, Binary1280 valueZ1, Binary1280 inverseWidth,
+            int cellWidth, SectionBox box, ExPrecisionSink sink, int localX, int localY, int baseZ,
+            boolean[] decided) {
+        Int1024 x = box.x(localX);
+        Int1024 y = box.y(localY);
+        Binary1280 step = valueZ1.subtract(valueZ0).multiply(inverseWidth);
+        Binary1280 value = valueZ0;
+        for (int lz = 0; lz < cellWidth; lz++) {
+            // 已决位置也要递推，否则同一行后面的精确值会变。
+            if (decided == null || !decided[(localX << 8) | (localY << 4) | (baseZ + lz)]) {
+                sink.accept(x, y, box.z(baseZ + lz), value);
+            }
+            if (lz != cellWidth - 1) {
+                value = value.add(step);
             }
         }
     }
@@ -612,13 +725,30 @@ public final class ExPrecisionCellSampler {
         return corners[(i * cornersY + j) * cornersZ + k];
     }
 
+    private static CellFractions[] prepareCellFractions() {
+        CellFractions[] out = new CellFractions[SECTION_SIZE + 1];
+        for (int cell = 1; cell <= SECTION_SIZE; cell++) {
+            if (SECTION_SIZE % cell == 0) {
+                out[cell] = makeCellFractions(cell);
+            }
+        }
+        return out;
+    }
+
+    private static CellFractions cellFractions(int cell) {
+        if (cell > 0 && cell <= SECTION_SIZE && CELL_FRACTIONS[cell] != null) {
+            return CELL_FRACTIONS[cell];
+        }
+        return makeCellFractions(cell);
+    }
+
     /** 段内每个偏移量的分数：{@code offset / cell}，分母是小于等于 16 的整数。 */
-    private static Binary1280[] fractions(int cell) {
+    private static CellFractions makeCellFractions(int cell) {
         Binary1280 divisor = Binary1280.of((long) cell);
         Binary1280[] out = new Binary1280[cell];
         for (int offset = 0; offset < cell; offset++) {
             out[offset] = Binary1280.of((long) offset).divide(divisor);
         }
-        return out;
+        return new CellFractions(out, Binary1280.ONE.divide(divisor));
     }
 }
