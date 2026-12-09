@@ -1,5 +1,7 @@
 package com.inf.farlands.simulation.int1024.noise;
 
+import com.inf.farlands.FarlandsConfig;
+import com.inf.farlands.InfsFarlands;
 import com.inf.farlands.simulation.int1024.util.ExPrecisionSink;
 import com.inf.farlands.simulation.int1024.util.SectionBox;
 import love.crysh.long2.binaries.binary1280.Binary1280;
@@ -88,6 +90,30 @@ public final class ExPrecisionCellSampler {
      */
     private static final long MARGIN_EXPONENT = -1240L;
 
+    /** 每格最多几轮「读区间、判一次、推进一次」。用尽即走完整路径。 */
+    private static final int CERTIFY_ROUNDS = 5;
+
+    /** 临时读数，用完删除：每多少段打一行累计量。 */
+    private static final long REPORT_EVERY = 64L;
+
+    /**
+     * 临时读数，用完删除。六个计数器在同一个锁里一起加。
+     *
+     * <p>
+     * 填充任务跑在 {@code farlands-sim} 池上，多个线程会同时进出 {@code farlands$certified}。逐字段用 {@code AtomicLong}
+     * 只能保证每个数自身不丢，保证不了它们的组合是同一次读取：窗口里可能有一段的格数已加、区间次数还没加。要让
+     * {@code certified} 加 {@code fallback} 恰好等于段数乘每段格数，六个值必须一次落定，所以用一把锁。
+     *
+     * <p>
+     * 每段只进一次锁，量级是每秒百余次，代价可以忽略。
+     */
+    private static long SECTIONS;
+    private static long CERTIFIED_CELLS;
+    private static long FALLBACK_CELLS;
+    private static long BOUNDS_CALLS;
+    private static long REVEALS;
+    private static long EXACT_CALLS;
+
     private ExPrecisionCellSampler() {
     }
 
@@ -105,6 +131,12 @@ public final class ExPrecisionCellSampler {
         Binary1280[] widthFractions = fractions(cellWidth);
         Binary1280[] heightFractions = fractions(cellHeight);
         Binary1280 inverseWidth = Binary1280.ONE.divide(Binary1280.of((long) cellWidth));
+        // 三档顺序固定：会话、可分解、全角点。后者与前两者都保留，任何一档可单独关掉做对照。
+        if (density instanceof ExPrecisionSectionDensity provider
+                && farlands$certified(provider, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
+                        widthFractions, heightFractions, inverseWidth, sink)) {
+            return;
+        }
         if (density instanceof ExPrecisionSeparableDensity separable) {
             farlands$separated(separable, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
                     widthFractions, heightFractions, inverseWidth, sink);
@@ -134,6 +166,154 @@ public final class ExPrecisionCellSampler {
     }
 
     /**
+     * 会话路径：按角点区间整格认证，证不出就退回完整求值。
+     *
+     * <p>
+     * 返回 {@code false} 表示密度这次不提供快判，调用方继续走原来那两档。返回 {@code true} 表示整段已经处理完：认证
+     * 成功的格交给 {@link ExPrecisionSink#acceptCell}，被拒或证不出的格用精确角点跑原 {@code fillCell}。
+     *
+     * <p>
+     * 预算是两道：每格最多 {@link #CERTIFY_ROUNDS} 轮，整段最多 {@code 4 * 角点数} 次推进。两道上限都在
+     * {@link ExPrecisionSectionSession} 的「推进必有进展」前提下一同保证终止。
+     */
+    private static boolean farlands$certified(ExPrecisionSectionDensity provider, SectionBox box, int cellWidth,
+            int cellHeight, int cornersX, int cornersY, int cornersZ, Binary1280[] widthFractions,
+            Binary1280[] heightFractions, Binary1280 inverseWidth, ExPrecisionSink sink) {
+        ExPrecisionSectionSession session = provider.openSession(box.originX(), box.originY(), box.originZ(),
+                cellWidth, cellHeight);
+        if (session == null) {
+            return false;
+        }
+        int cornerCount = cornersX * cornersY * cornersZ;
+        int budget = 4 * cornerCount;
+        int certifiedCells = 0;
+        int fallbackCells = 0;
+        long boundsCalls = 0L;
+        long reveals = 0L;
+        long exactCalls = 0L;
+        Binary1280[] scratch = new Binary1280[2];
+        Binary1280[] exactCorners = new Binary1280[cornerCount];
+        int[] slots = new int[8];
+        int cellsX = SECTION_SIZE / cellWidth;
+        int cellsY = SECTION_SIZE / cellHeight;
+        for (int jc = 0; jc < cellsY; jc++) {
+            for (int kc = 0; kc < cellsX; kc++) {
+                for (int ic = 0; ic < cellsX; ic++) {
+                    int fill = 0;
+                    for (int di = 0; di <= 1; di++) {
+                        for (int dj = 0; dj <= 1; dj++) {
+                            for (int dk = 0; dk <= 1; dk++) {
+                                slots[fill++] = ((ic + di) * cornersY + (jc + dj)) * cornersZ + (kc + dk);
+                            }
+                        }
+                    }
+                    boolean certified = false;
+                    for (int round = 0; round < CERTIFY_ROUNDS; round++) {
+                        boolean ordered = true;
+                        Binary1280 lowest = null;
+                        Binary1280 highest = null;
+                        Binary1280 magnitude = Binary1280.ZERO;
+                        for (int c = 0; c < 8 && ordered; c++) {
+                            boundsCalls++;
+                            if (!session.bounds(slots[c], scratch) || !farlands$ordered(scratch[0], scratch[1])) {
+                                ordered = false;
+                                break;
+                            }
+                            if (lowest == null || scratch[0].compareTo(lowest) < 0) {
+                                lowest = scratch[0];
+                            }
+                            if (highest == null || scratch[1].compareTo(highest) > 0) {
+                                highest = scratch[1];
+                            }
+                            Binary1280 lowMagnitude = Binary1280.abs(scratch[0]);
+                            Binary1280 highMagnitude = Binary1280.abs(scratch[1]);
+                            if (lowMagnitude.compareTo(magnitude) > 0) {
+                                magnitude = lowMagnitude;
+                            }
+                            if (highMagnitude.compareTo(magnitude) > 0) {
+                                magnitude = highMagnitude;
+                            }
+                        }
+                        if (ordered) {
+                            Binary1280 margin = Binary1280.scalb(magnitude, MARGIN_EXPONENT);
+                            Binary1280 lower = lowest.subtract(margin).nextDown();
+                            Binary1280 upper = highest.add(margin).nextUp();
+                            boolean allPositive = lower.compareTo(POSITIVE_THRESHOLD) > 0;
+                            boolean allNonPositive = upper.compareTo(POSITIVE_THRESHOLD) <= 0;
+                            if ((allPositive || allNonPositive)
+                                    && sink.acceptCell(box.x(ic * cellWidth), box.y(jc * cellHeight),
+                                            box.z(kc * cellWidth), cellWidth, cellHeight, allPositive)) {
+                                certified = true;
+                                break;
+                            }
+                        }
+                        if (budget <= 0) {
+                            break;
+                        }
+                        boolean progress = false;
+                        for (int c = 0; c < 8 && budget > 0; c++) {
+                            if (session.advance(slots[c])) {
+                                progress = true;
+                                budget--;
+                                reveals++;
+                            }
+                        }
+                        if (!progress) {
+                            break;
+                        }
+                    }
+                    if (certified) {
+                        certifiedCells++;
+                        continue;
+                    }
+                    fallbackCells++;
+                    for (int c = 0; c < 8; c++) {
+                        exactCalls++;
+                        exactCorners[slots[c]] = session.exact(slots[c]);
+                    }
+                    farlands$fillCell(exactCorners, ic, jc, kc, cornersY, cornersZ, cellWidth, cellHeight, box,
+                            sink, widthFractions, heightFractions, inverseWidth);
+                }
+            }
+        }
+        farlands$recordSection(certifiedCells, fallbackCells, boundsCalls, reveals, exactCalls);
+        return true;
+    }
+
+    /**
+     * 临时读数，用完删除：把本段的计数一次落定，到窗口边界时打一行。
+     *
+     * <p>
+     * 六个值在同一把锁里加，所以任何一行都是整数段的快照：{@code certified} 加 {@code fallback} 等于段数乘每段格数，
+     * {@code exact} 等于 {@code fallback} 乘八，{@code reveals} 不超过段数乘每段预算。
+     */
+    private static void farlands$recordSection(int certified, int fallback, long bounds, long reveals, long exact) {
+        long[] snapshot;
+        synchronized (ExPrecisionCellSampler.class) {
+            SECTIONS++;
+            CERTIFIED_CELLS += certified;
+            FALLBACK_CELLS += fallback;
+            BOUNDS_CALLS += bounds;
+            REVEALS += reveals;
+            EXACT_CALLS += exact;
+            if (SECTIONS % REPORT_EVERY != 0L) {
+                return;
+            }
+            snapshot = new long[] { SECTIONS, CERTIFIED_CELLS, FALLBACK_CELLS, BOUNDS_CALLS, REVEALS, EXACT_CALLS };
+        }
+        if (FarlandsConfig.logStageMetrics) {
+            InfsFarlands.LOGGER.info(
+                    "FLSIMEX secs={} certified={} fallback={} bounds={} reveals={} exact={}",
+                    snapshot[0], snapshot[1], snapshot[2], snapshot[3], snapshot[4], snapshot[5]);
+        }
+    }
+
+    /** 区间是否可用：两端有限且不下界大于上界。端点一坏，扩张会得到 NaN，而 NaN 在 Long2 的自然序里判在门槛之上。 */
+    private static boolean farlands$ordered(Binary1280 low, Binary1280 high) {
+        return low.isFinite() && high.isFinite() && low.compareTo(high) <= 0;
+    }
+
+    /**
      * 可分解密度的两遍走法：先算「其余各项」与区间，再整格判定，最后只对歧义格补精确值。
      *
      * <p>
@@ -146,6 +326,7 @@ public final class ExPrecisionCellSampler {
         Binary1280[] remaining = new Binary1280[count];
         Binary1280[] lowBounds = new Binary1280[count];
         Binary1280[] highBounds = new Binary1280[count];
+        boolean[] usable = new boolean[count];
         Binary1280[] bounds = new Binary1280[2];
         for (int i = 0; i < cornersX; i++) {
             Int1024 x = box.originX().add(Int1024.of((long) i * cellWidth));
@@ -159,6 +340,7 @@ public final class ExPrecisionCellSampler {
                     density.combineBounds(base, y, bounds);
                     lowBounds[slot] = bounds[0];
                     highBounds[slot] = bounds[1];
+                    usable[slot] = farlands$ordered(bounds[0], bounds[1]);
                 }
             }
         }
@@ -172,10 +354,15 @@ public final class ExPrecisionCellSampler {
                     Binary1280 lowest = null;
                     Binary1280 highest = null;
                     Binary1280 magnitude = Binary1280.ZERO;
-                    for (int di = 0; di <= 1; di++) {
-                        for (int dj = 0; dj <= 1; dj++) {
+                    boolean ordered = true;
+                    for (int di = 0; di <= 1 && ordered; di++) {
+                        for (int dj = 0; dj <= 1 && ordered; dj++) {
                             for (int dk = 0; dk <= 1; dk++) {
                                 int slot = ((ic + di) * cornersY + (jc + dj)) * cornersZ + (kc + dk);
+                                if (!usable[slot]) {
+                                    ordered = false;
+                                    break;
+                                }
                                 Binary1280 low = lowBounds[slot];
                                 Binary1280 high = highBounds[slot];
                                 if (lowest == null || low.compareTo(lowest) < 0) {
@@ -197,17 +384,21 @@ public final class ExPrecisionCellSampler {
                     }
                     // 角点区间本身是逐点的严格外包，但插值实现不是精确凸组合：Z 那一路按步长累加，误差能把内部值
                     // 推到门槛另一侧。所以按包络量级补一个舍入余量，两端各再挪一个 ulp。
-                    Binary1280 margin = Binary1280.scalb(magnitude, MARGIN_EXPONENT);
-                    Binary1280 lower = lowest.subtract(margin).nextDown();
-                    Binary1280 upper = highest.add(margin).nextUp();
-                    // 判据是消费方实际看到的那一个：含水层按 value.toDouble() > 0 判，而有限数的
-                    // toDouble() 为正恰好等价于 value 大于 2^-1075。拿零当门槛会把 2^-1075 量级的正
-                    // 密度判成实心，而含水层判它为空。
-                    boolean allPositive = lower.compareTo(POSITIVE_THRESHOLD) > 0;
-                    boolean allNonPositive = upper.compareTo(POSITIVE_THRESHOLD) <= 0;
-                    if ((allPositive || allNonPositive) && sink.acceptCell(box.x(ic * cellWidth),
-                            box.y(jc * cellHeight), box.z(kc * cellWidth), cellWidth, cellHeight, allPositive)) {
-                        continue;
+                    // 任何一个角点的区间不可用、即非有限或端点倒置时，不做判定，直接走完整路径。
+                    if (ordered) {
+                        Binary1280 margin = Binary1280.scalb(magnitude, MARGIN_EXPONENT);
+                        Binary1280 lower = lowest.subtract(margin).nextDown();
+                        Binary1280 upper = highest.add(margin).nextUp();
+                        // 判据是消费方实际看到的那一个：含水层按 value.toDouble() > 0 判，而有限数的
+                        // toDouble() 为正恰好等价于 value 大于 2^-1075。拿零当门槛会把 2^-1075 量级的正
+                        // 密度判成实心，而含水层判它为空。
+                        boolean allPositive = lower.compareTo(POSITIVE_THRESHOLD) > 0;
+                        boolean allNonPositive = upper.compareTo(POSITIVE_THRESHOLD) <= 0;
+                        if ((allPositive || allNonPositive)
+                                && sink.acceptCell(box.x(ic * cellWidth), box.y(jc * cellHeight),
+                                        box.z(kc * cellWidth), cellWidth, cellHeight, allPositive)) {
+                            continue;
+                        }
                     }
                     if (exact == null) {
                         exact = new Binary1280[count];
