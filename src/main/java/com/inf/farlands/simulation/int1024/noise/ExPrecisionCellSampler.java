@@ -26,6 +26,23 @@ import love.crysh.long2.ints.Int1024;
  * </ul>
  *
  * <p>
+ * 凸性只对实数成立，实现不是精确的凸组合：Y 与 X 每级是「减、乘、加」三次舍入，Z 那一路按同一个舍入后的步长累加，
+ * 误差可以把内部值推到门槛的另一侧。所以整格判定要给角点包络补一个舍入余量 {@code E}，两端各再挪一个 ulp：
+ *
+ * <pre>
+ * E = max|角点包络端点| * 2^-1240
+ * lo = RN(L - E).nextDown()      hi = RN(H + E).nextUp()
+ * lo &gt; 2^-1075 判正            hi &lt;= 2^-1075 判非正
+ * </pre>
+ *
+ * <p>
+ * {@code E} 盖住的是 {@code 64 * ulp(16S)}：Y 与 X 两级各 {@code 3η} 到 {@code 6η}，Z 的步长相对误差加
+ * {@code n <= 15} 次递推不超过 {@code 37η}，取 {@code 64η} 留余量；{@code S} 是包络的正规二次幂，{@code η} 是
+ * {@code ulp(16S)}。宽 8 的反例是：门槛上方相邻数间隔 {@code U}，低侧四角取 {@code B + 6U}、高侧四角取
+ * {@code B + U}，步长精确为 {@code -5U/8}，累加到 {@code lz = 6} 时正好落在 {@code B} 上，而八个角点都严格高于
+ * {@code B}。
+ *
+ * <p>
  * 判据门槛不是零：消费方拿到的是 {@code value.toDouble()}，而有限数的 {@code toDouble()} 为正恰好等价于
  * {@code value > 2^-1075}，因为 {@code 2^-1075} 正落在 0 与最小次正规之间、舍入取偶后归零。拿零当门槛会把
  * {@code 2^-1075} 量级的正密度判成实心，而消费方判它为空。
@@ -60,6 +77,16 @@ public final class ExPrecisionCellSampler {
      * 0 与它之间，取偶后归零，所以「{@code toDouble()} 为正」等价于「{@code value > 2^-1075}」。二次幂可精确表示。
      */
     private static final Binary1280 POSITIVE_THRESHOLD = Binary1280.scalb(Binary1280.ONE, -1075L);
+
+    /**
+     * 插值舍入余量的指数，{@code E = 角点包络最大绝对值 * 2^-1240}。
+     *
+     * <p>
+     * 要盖住的量是 {@code 64 * ulp(16S)}，其中 {@code S} 是不小于包络端点的正规二次幂。包络最大绝对值
+     * {@code A} 落在 {@code [S/2, S]}，所以 {@code A * 2^-1240 >= 2^(e-1-1240) = 2^(e-1241)}，恰好够，乘二次幂精确。
+     * 若换成精确的 {@code 2^(e-1241)} 还要先求 {@code S} 的指数，这里用略宽一档换掉那次求值。
+     */
+    private static final long MARGIN_EXPONENT = -1240L;
 
     private ExPrecisionCellSampler() {
     }
@@ -142,24 +169,42 @@ public final class ExPrecisionCellSampler {
         for (int jc = 0; jc < cellsY; jc++) {
             for (int kc = 0; kc < cellsX; kc++) {
                 for (int ic = 0; ic < cellsX; ic++) {
-                    boolean allPositive = true;
-                    boolean allNonPositive = true;
+                    Binary1280 lowest = null;
+                    Binary1280 highest = null;
+                    Binary1280 magnitude = Binary1280.ZERO;
                     for (int di = 0; di <= 1; di++) {
                         for (int dj = 0; dj <= 1; dj++) {
                             for (int dk = 0; dk <= 1; dk++) {
                                 int slot = ((ic + di) * cornersY + (jc + dj)) * cornersZ + (kc + dk);
-                                // 判据是消费方实际看到的那一个：含水层按 value.toDouble() > 0 判，而有限数的
-                                // toDouble() 为正恰好等价于 value 大于 2^-1075。拿零当门槛会把 2^-1075 量级的正
-                                // 密度判成实心，而含水层判它为空。
-                                if (lowBounds[slot].compareTo(POSITIVE_THRESHOLD) <= 0) {
-                                    allPositive = false;
+                                Binary1280 low = lowBounds[slot];
+                                Binary1280 high = highBounds[slot];
+                                if (lowest == null || low.compareTo(lowest) < 0) {
+                                    lowest = low;
                                 }
-                                if (highBounds[slot].compareTo(POSITIVE_THRESHOLD) > 0) {
-                                    allNonPositive = false;
+                                if (highest == null || high.compareTo(highest) > 0) {
+                                    highest = high;
+                                }
+                                Binary1280 lowMagnitude = Binary1280.abs(low);
+                                Binary1280 highMagnitude = Binary1280.abs(high);
+                                if (lowMagnitude.compareTo(magnitude) > 0) {
+                                    magnitude = lowMagnitude;
+                                }
+                                if (highMagnitude.compareTo(magnitude) > 0) {
+                                    magnitude = highMagnitude;
                                 }
                             }
                         }
                     }
+                    // 角点区间本身是逐点的严格外包，但插值实现不是精确凸组合：Z 那一路按步长累加，误差能把内部值
+                    // 推到门槛另一侧。所以按包络量级补一个舍入余量，两端各再挪一个 ulp。
+                    Binary1280 margin = Binary1280.scalb(magnitude, MARGIN_EXPONENT);
+                    Binary1280 lower = lowest.subtract(margin).nextDown();
+                    Binary1280 upper = highest.add(margin).nextUp();
+                    // 判据是消费方实际看到的那一个：含水层按 value.toDouble() > 0 判，而有限数的
+                    // toDouble() 为正恰好等价于 value 大于 2^-1075。拿零当门槛会把 2^-1075 量级的正
+                    // 密度判成实心，而含水层判它为空。
+                    boolean allPositive = lower.compareTo(POSITIVE_THRESHOLD) > 0;
+                    boolean allNonPositive = upper.compareTo(POSITIVE_THRESHOLD) <= 0;
                     if ((allPositive || allNonPositive) && sink.acceptCell(box.x(ic * cellWidth),
                             box.y(jc * cellHeight), box.z(kc * cellWidth), cellWidth, cellHeight, allPositive)) {
                         continue;
