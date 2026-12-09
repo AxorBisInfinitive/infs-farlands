@@ -114,6 +114,11 @@ public final class ExPrecisionCellSampler {
     private static long REVEALS;
     private static long EXACT_CALLS;
 
+    /** 临时读数，用完删除：掩码路径的段数、已决体素数、需要精确补齐的格数。 */
+    private static long MASK_SECTIONS;
+    private static long MASK_DECIDED;
+    private static long MASK_UNDECIDED_CELLS;
+
     private ExPrecisionCellSampler() {
     }
 
@@ -131,7 +136,12 @@ public final class ExPrecisionCellSampler {
         Binary1280[] widthFractions = fractions(cellWidth);
         Binary1280[] heightFractions = fractions(cellHeight);
         Binary1280 inverseWidth = Binary1280.ONE.divide(Binary1280.of((long) cellWidth));
-        // 三档顺序固定：会话、可分解、全角点。后者与前两者都保留，任何一档可单独关掉做对照。
+        // 四档顺序固定：掩码、会话、可分解、全角点。后者三者都保留，任何一档可单独关掉做对照。
+        if (density instanceof ExPrecisionMaskDensity masked
+                && farlands$masked(masked, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
+                        widthFractions, heightFractions, inverseWidth, sink)) {
+            return;
+        }
         if (density instanceof ExPrecisionSectionDensity provider
                 && farlands$certified(provider, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
                         widthFractions, heightFractions, inverseWidth, sink)) {
@@ -159,7 +169,7 @@ public final class ExPrecisionCellSampler {
             for (int kc = 0; kc < cellsX; kc++) {
                 for (int ic = 0; ic < cellsX; ic++) {
                     farlands$fillCell(corners, ic, jc, kc, cornersY, cornersZ, cellWidth, cellHeight, box, sink,
-                            widthFractions, heightFractions, inverseWidth);
+                            widthFractions, heightFractions, inverseWidth, null);
                 }
             }
         }
@@ -272,12 +282,122 @@ public final class ExPrecisionCellSampler {
                         exactCorners[slots[c]] = session.exact(slots[c]);
                     }
                     farlands$fillCell(exactCorners, ic, jc, kc, cornersY, cornersZ, cellWidth, cellHeight, box,
-                            sink, widthFractions, heightFractions, inverseWidth);
+                            sink, widthFractions, heightFractions, inverseWidth, null);
                 }
             }
         }
         farlands$recordSection(certifiedCells, fallbackCells, boundsCalls, reveals, exactCalls);
         return true;
+    }
+
+    /**
+     * 掩码路径：密度直接给出逐体素材料，未决体素回落到会话的精确角点。
+     *
+     * <p>
+     * 返回 {@code false} 表示这次没有掩码可用，调用方继续走会话路径。返回 {@code true} 表示整段已写完：已决体素交给
+     * {@link ExPrecisionSink#acceptDecided}，未决体素由精确角点经 {@code farlands$fillCell} 的跳过变体写入。
+     *
+     * <p>
+     * sink 拒收某个已决体素时把它改回未决，而不是整段放弃：材料规则由 sink 定，本层不替它假设。
+     *
+     * <p>
+     * 先要掩码再开会话：掩码拒绝时不必付一次会话构造。
+     */
+    private static boolean farlands$masked(ExPrecisionMaskDensity density, SectionBox box, int cellWidth,
+            int cellHeight, int cornersX, int cornersY, int cornersZ, Binary1280[] widthFractions,
+            Binary1280[] heightFractions, Binary1280 inverseWidth, ExPrecisionSink sink) {
+        int voxels = SECTION_SIZE * SECTION_SIZE * SECTION_SIZE;
+        boolean[] decided = new boolean[voxels];
+        boolean[] solid = new boolean[voxels];
+        if (!density.mask(box.originX(), box.originY(), box.originZ(), cellWidth, cellHeight, decided, solid)) {
+            return false;
+        }
+        ExPrecisionSectionSession session = density.openSession(box.originX(), box.originY(), box.originZ(),
+                cellWidth, cellHeight);
+        if (session == null) {
+            return false;
+        }
+        long decidedVoxels = 0L;
+        for (int x = 0; x < SECTION_SIZE; x++) {
+            Int1024 worldX = box.x(x);
+            for (int y = 0; y < SECTION_SIZE; y++) {
+                Int1024 worldY = box.y(y);
+                for (int z = 0; z < SECTION_SIZE; z++) {
+                    int index = (x << 8) | (y << 4) | z;
+                    if (!decided[index]) {
+                        continue;
+                    }
+                    if (sink.acceptDecided(worldX, worldY, box.z(z), solid[index])) {
+                        decidedVoxels++;
+                    } else {
+                        decided[index] = false;
+                    }
+                }
+            }
+        }
+        Binary1280[] exactCorners = new Binary1280[cornersX * cornersY * cornersZ];
+        int cellsX = SECTION_SIZE / cellWidth;
+        int cellsY = SECTION_SIZE / cellHeight;
+        long undecidedCells = 0L;
+        for (int jc = 0; jc < cellsY; jc++) {
+            for (int kc = 0; kc < cellsX; kc++) {
+                for (int ic = 0; ic < cellsX; ic++) {
+                    if (farlands$cellDecided(decided, ic, jc, kc, cellWidth, cellHeight)) {
+                        continue;
+                    }
+                    undecidedCells++;
+                    for (int di = 0; di <= 1; di++) {
+                        for (int dj = 0; dj <= 1; dj++) {
+                            for (int dk = 0; dk <= 1; dk++) {
+                                int slot = ((ic + di) * cornersY + (jc + dj)) * cornersZ + (kc + dk);
+                                if (exactCorners[slot] == null) {
+                                    exactCorners[slot] = session.exact(slot);
+                                }
+                            }
+                        }
+                    }
+                    farlands$fillCell(exactCorners, ic, jc, kc, cornersY, cornersZ, cellWidth, cellHeight, box,
+                            sink, widthFractions, heightFractions, inverseWidth, decided);
+                }
+            }
+        }
+        farlands$recordMask(decidedVoxels, undecidedCells);
+        return true;
+    }
+
+    /** 该格的体素是否全部已决。 */
+    private static boolean farlands$cellDecided(boolean[] decided, int ic, int jc, int kc, int cellWidth,
+            int cellHeight) {
+        for (int ly = 0; ly < cellHeight; ly++) {
+            int y = jc * cellHeight + ly;
+            for (int lx = 0; lx < cellWidth; lx++) {
+                int x = ic * cellWidth + lx;
+                for (int lz = 0; lz < cellWidth; lz++) {
+                    if (!decided[(x << 8) | (y << 4) | (kc * cellWidth + lz)]) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /** 临时读数，用完删除：掩码路径的累计量，每 64 段打一行。 */
+    private static void farlands$recordMask(long decidedVoxels, long undecidedCells) {
+        long[] snapshot;
+        synchronized (ExPrecisionCellSampler.class) {
+            MASK_SECTIONS++;
+            MASK_DECIDED += decidedVoxels;
+            MASK_UNDECIDED_CELLS += undecidedCells;
+            if (MASK_SECTIONS % REPORT_EVERY != 0L) {
+                return;
+            }
+            snapshot = new long[] { MASK_SECTIONS, MASK_DECIDED, MASK_UNDECIDED_CELLS };
+        }
+        if (FarlandsConfig.logStageMetrics) {
+            InfsFarlands.LOGGER.info("FLSIMEXM secs={} decidedVoxels={} undecidedCells={}", snapshot[0],
+                    snapshot[1], snapshot[2]);
+        }
     }
 
     /**
@@ -425,7 +545,7 @@ public final class ExPrecisionCellSampler {
                         }
                     }
                     farlands$fillCell(exact, ic, jc, kc, cornersY, cornersZ, cellWidth, cellHeight, box, sink,
-                            widthFractions, heightFractions, inverseWidth);
+                            widthFractions, heightFractions, inverseWidth, null);
                 }
             }
         }
@@ -441,7 +561,7 @@ public final class ExPrecisionCellSampler {
      */
     private static void farlands$fillCell(Binary1280[] corners, int ic, int jc, int kc, int cornersY, int cornersZ,
             int cellWidth, int cellHeight, SectionBox box, ExPrecisionSink sink, Binary1280[] widthFractions,
-            Binary1280[] heightFractions, Binary1280 inverseWidth) {
+            Binary1280[] heightFractions, Binary1280 inverseWidth, boolean[] decided) {
         Binary1280 n000 = at(corners, ic, jc, kc, cornersY, cornersZ);
         Binary1280 n100 = at(corners, ic + 1, jc, kc, cornersY, cornersZ);
         Binary1280 n010 = at(corners, ic, jc + 1, kc, cornersY, cornersZ);
@@ -476,7 +596,10 @@ public final class ExPrecisionCellSampler {
                 Binary1280 step = valueZ1.subtract(valueZ0).multiply(inverseWidth);
                 Binary1280 value = valueZ0;
                 for (int lz = 0; lz < cellWidth; lz++) {
-                    sink.accept(x, y, box.z(baseZ + lz), value);
+                    // decided 非空时只写未决体素；步长照样递推，否则后面的值会错。
+                    if (decided == null || !decided[((baseX + lx) << 8) | ((baseY + ly) << 4) | (baseZ + lz)]) {
+                        sink.accept(x, y, box.z(baseZ + lz), value);
+                    }
                     if (lz != cellWidth - 1) {
                         value = value.add(step);
                     }

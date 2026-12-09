@@ -19,6 +19,28 @@ public interface ExPrecisionSink {
     void accept(Int1024 x, Int1024 y, Int1024 z, Binary1280 value);
 
     /**
+     * 一格的落点，材料已由判据定下，手上没有真实密度。
+     *
+     * <p>
+     * 与 {@link #acceptCell} 是「逐体素」对「整格」：两者都只拿一个布尔，实现方按自己的材料规则把它落成方块，不得假设
+     * 「实心就是某一种方块」，含水层可能给出水或岩浆。默认不接管，返回 {@code false}，调用方退回精确路径逐体素送
+     * {@link #accept}。
+     *
+     * <p>
+     * <b>不得依赖密度的幅值。</b>本入口手上只有符号相同的代表值，真实密度不在参数里。含水层若要拿幅值做算术，例如
+     * 比较两条密度或按梯度求液位，必须在自己这一层拒收本入口，退回精确路径。
+     *
+     * @param x     绝对 X
+     * @param y     绝对 Y
+     * @param z     绝对 Z
+     * @param solid 该体素是否落在正侧
+     * @return 是否已接管
+     */
+    default boolean acceptDecided(Int1024 x, Int1024 y, Int1024 z, boolean solid) {
+        return false;
+    }
+
+    /**
      * 一个 cell 内全部体素同判时的一次性写入。
      *
      * <p>
