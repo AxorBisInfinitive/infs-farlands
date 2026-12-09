@@ -18,11 +18,17 @@ import love.crysh.long2.ints.Int1024;
  * <ul>
  * <li><b>分解复用。</b> 密度实现 {@link ExPrecisionSeparableDensity} 时，「与 y 无关的一项」在 25 个 (x, z) 上只有
  * 一份，按 (i, k) 惰性求值后由三个 j 复用。</li>
- * <li><b>整格落定。</b> 同上，先用区间把八个角点夹住；八个角点的区间同为正或同为非正时，整格的值域不可能跨零，
- * 直接交给 {@link ExPrecisionSink#acceptCell}，或按代表值逐体素写。</li>
- * <li><b>区间不成立时才精确。</b> 分类不成立的格才把八个角点的精确值补出来并插值，所以 depth 那一项在绝大多数格上
- * 一次都不算。</li>
+ * <li><b>整格落定。</b> 同上，先用区间把八个角点夹住；八个角点在消费方的判据下结论恒定时，整格直接交给
+ * {@link ExPrecisionSink#acceptCell}。sink 不接管就退回精确路径，不灌代表值：代表值只对「材料只看符号」的实现成立，
+ * 而这是 sink 自己的事，本层不替它假设。</li>
+ * <li><b>区间不成立时才精确。</b> 分类不成立或 sink 不收的格才把八个角点的精确值补出来并插值，所以 depth 那一项在
+ * 绝大多数格上一次都不算。</li>
  * </ul>
+ *
+ * <p>
+ * 判据门槛不是零：消费方拿到的是 {@code value.toDouble()}，而有限数的 {@code toDouble()} 为正恰好等价于
+ * {@code value > 2^-1075}，因为 {@code 2^-1075} 正落在 0 与最小次正规之间、舍入取偶后归零。拿零当门槛会把
+ * {@code 2^-1075} 量级的正密度判成实心，而消费方判它为空。
  *
  * <p>
  * 凸性是整格落定的依据：插值权重是原始分数 {@code lx / cellWidth}，落在 {@code [0, 1]}，{@code 1 - t} 与 {@code t}
@@ -45,6 +51,15 @@ public final class ExPrecisionCellSampler {
 
     /** 段边长，方块。 */
     public static final int SECTION_SIZE = SectionBox.SIZE;
+
+    /**
+     * 整格落定的判据门槛，{@code 2^-1075}。
+     *
+     * <p>
+     * 消费方按 {@code value.toDouble() > 0} 判材料，而二元浮点的最小次正规是 {@code 2^-1074}：{@code 2^-1075} 恰在
+     * 0 与它之间，取偶后归零，所以「{@code toDouble()} 为正」等价于「{@code value > 2^-1075}」。二次幂可精确表示。
+     */
+    private static final Binary1280 POSITIVE_THRESHOLD = Binary1280.scalb(Binary1280.ONE, -1075L);
 
     private ExPrecisionCellSampler() {
     }
@@ -133,25 +148,20 @@ public final class ExPrecisionCellSampler {
                         for (int dj = 0; dj <= 1; dj++) {
                             for (int dk = 0; dk <= 1; dk++) {
                                 int slot = ((ic + di) * cornersY + (jc + dj)) * cornersZ + (kc + dk);
-                                if (lowBounds[slot].compareTo(Binary1280.ZERO) <= 0) {
+                                // 判据是消费方实际看到的那一个：含水层按 value.toDouble() > 0 判，而有限数的
+                                // toDouble() 为正恰好等价于 value 大于 2^-1075。拿零当门槛会把 2^-1075 量级的正
+                                // 密度判成实心，而含水层判它为空。
+                                if (lowBounds[slot].compareTo(POSITIVE_THRESHOLD) <= 0) {
                                     allPositive = false;
                                 }
-                                if (highBounds[slot].compareTo(Binary1280.ZERO) > 0) {
+                                if (highBounds[slot].compareTo(POSITIVE_THRESHOLD) > 0) {
                                     allNonPositive = false;
                                 }
                             }
                         }
                     }
-                    if (allPositive || allNonPositive) {
-                        int baseX = ic * cellWidth;
-                        int baseY = jc * cellHeight;
-                        int baseZ = kc * cellWidth;
-                        boolean handled = sink.acceptCell(box.x(baseX), box.y(baseY), box.z(baseZ), cellWidth,
-                                cellHeight, allPositive);
-                        if (!handled) {
-                            farlands$fillUniform(baseX, baseY, baseZ, cellWidth, cellHeight,
-                                    allPositive ? Binary1280.ONE : Binary1280.ONE.negate(), box, sink);
-                        }
+                    if ((allPositive || allNonPositive) && sink.acceptCell(box.x(ic * cellWidth),
+                            box.y(jc * cellHeight), box.z(kc * cellWidth), cellWidth, cellHeight, allPositive)) {
                         continue;
                     }
                     if (exact == null) {
@@ -234,20 +244,6 @@ public final class ExPrecisionCellSampler {
                     if (lz != cellWidth - 1) {
                         value = value.add(step);
                     }
-                }
-            }
-        }
-    }
-
-    /** 整格同号但 sink 不接管时的落点：按代表值逐体素写，符号与真实密度相同。 */
-    private static void farlands$fillUniform(int baseX, int baseY, int baseZ, int cellWidth, int cellHeight,
-            Binary1280 representative, SectionBox box, ExPrecisionSink sink) {
-        for (int ly = 0; ly < cellHeight; ly++) {
-            Int1024 y = box.y(baseY + ly);
-            for (int lx = 0; lx < cellWidth; lx++) {
-                Int1024 x = box.x(baseX + lx);
-                for (int lz = 0; lz < cellWidth; lz++) {
-                    sink.accept(x, y, box.z(baseZ + lz), representative);
                 }
             }
         }

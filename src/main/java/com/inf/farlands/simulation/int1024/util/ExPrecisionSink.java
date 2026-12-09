@@ -19,21 +19,27 @@ public interface ExPrecisionSink {
     void accept(Int1024 x, Int1024 y, Int1024 z, Binary1280 value);
 
     /**
-     * 一个 cell 内全部体素同号时的一次性写入。{@code solid} 为真表示该格密度恒为正，为假表示恒非正。
+     * 一个 cell 内全部体素同判时的一次性写入。
      *
      * <p>
-     * <b>代表值只保证符号。</b> 实现在这里拿不到真实密度，只能按符号选材料，所以消费方不得让材料依赖密度的幅值。
-     * 现有的两个含水层都只做符号判定，满足这条；将来若有含水层要读幅值，就不能走这个入口。
+     * {@code solid} 不是「密度为正」，而是<b>消费方自己的判据在这整格上恒定</b>：调用方已用
+     * {@code value.toDouble() > 0} 这个门槛证明该格每个体素的结果都与 {@code solid} 一致。所以实现方必须按自己的材料
+     * 规则把这个结论落下去，不得再假设「实心就是某一种方块」：含水层可能给出水或岩浆。
      *
      * <p>
-     * 默认不接管，返回 {false}，调用方退回逐体素。这样任何不知道本入口的 sink 都不受影响。
+     * 实现在这里拿不到逐体素的真实密度，所以材料的选取只能依据这个布尔值。判据里那个 {@code toDouble} 已经把
+     * {@code 2^-1075} 以下的正值折成零，调用方按同一门槛判定，两边因此不会分居零的两侧。
+     *
+     * <p>
+     * 默认不接管，返回 {@code false}，调用方退回精确路径，也就是补出真值再逐体素送 {@link #accept}。任何不知道本入口
+     * 的实现都不受影响，也不会被灌入代表值。
      *
      * @param originX    该格最小角的绝对 X
      * @param originY    该格最小角的绝对 Y
      * @param originZ    该格最小角的绝对 Z
      * @param cellWidth  横竖两轴的边长，方块
      * @param cellHeight 竖直轴的边长，方块
-     * @param solid      该格密度是否恒为正
+     * @param solid      该格全部体素是否都落在正侧
      * @return 是否已接管
      */
     default boolean acceptCell(Int1024 originX, Int1024 originY, Int1024 originZ, int cellWidth, int cellHeight,
