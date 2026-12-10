@@ -32,4 +32,10 @@ public interface ExPrecisionSectionDensity extends ExPrecisionInterpolatedDensit
      */
     ExPrecisionSectionSession openSession(Int1024 originX, Int1024 originY, Int1024 originZ, int cellWidth,
             int cellHeight);
+
+    /** 精确批次可以有比认证会话更宽的适用域。 */
+    default ExPrecisionSectionSession openExactSession(Int1024 originX, Int1024 originY, Int1024 originZ,
+            int cellWidth, int cellHeight) {
+        return this.openSession(originX, originY, originZ, cellWidth, cellHeight);
+    }
 }

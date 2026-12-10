@@ -39,4 +39,23 @@ public interface ExPrecisionSectionSession {
      * 必须与 {@link ExPrecisionDensity#computeExact} 逐位相同，实现方可以按角点缓存结果。
      */
     Binary1280 exact(int corner);
+
+    /** 是否可将多个格的精确角点合成一个批次。 */
+    default boolean batchesExactCorners() {
+        return false;
+    }
+
+    /** 补齐选中的槽位。wanted 为 null 表示整段，已填槽位保留。 */
+    default void exactCorners(boolean[] wanted, Binary1280[] out) {
+        for (int slot = 0; slot < out.length; slot++) {
+            if ((wanted == null || wanted[slot]) && out[slot] == null) {
+                out[slot] = this.exact(slot);
+            }
+        }
+    }
+
+    /** 可分解路径可按批次取得非 depth 项。返回假则由调用方逐点求值。 */
+    default boolean exactRemaining(Binary1280[] out) {
+        return false;
+    }
 }

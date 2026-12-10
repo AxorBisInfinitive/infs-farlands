@@ -38,4 +38,10 @@ public interface ExPrecisionMaskDensity extends ExPrecisionSectionDensity {
      */
     boolean mask(Int1024 originX, Int1024 originY, Int1024 originZ, int cellWidth, int cellHeight,
             boolean[] decided, boolean[] solid);
+
+    /** 允许掩码和精确补算共用该段会话。 */
+    default boolean mask(ExPrecisionSectionSession session, Int1024 originX, Int1024 originY, Int1024 originZ,
+            int cellWidth, int cellHeight, boolean[] decided, boolean[] solid) {
+        return this.mask(originX, originY, originZ, cellWidth, cellHeight, decided, solid);
+    }
 }

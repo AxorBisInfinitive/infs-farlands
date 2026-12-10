@@ -154,15 +154,19 @@ public final class ExPrecisionCellSampler {
         Binary1280[] heightFractions = cellFractions(cellHeight).values();
         Binary1280 inverseWidth = widthGrid.inverse();
         if (!exactOnly) {
-            if (density instanceof ExPrecisionMaskDensity masked
-                    && farlands$masked(masked, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
-                            widthFractions, heightFractions, inverseWidth, sink)) {
-                return;
-            }
-            if (density instanceof ExPrecisionSectionDensity provider
-                    && farlands$certified(provider, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
-                            widthFractions, heightFractions, inverseWidth, sink)) {
-                return;
+            if (density instanceof ExPrecisionSectionDensity provider) {
+                ExPrecisionSectionSession session = provider.openSession(box.originX(), box.originY(), box.originZ(),
+                        cellWidth, cellHeight);
+                if (session != null) {
+                    if (density instanceof ExPrecisionMaskDensity masked
+                            && farlands$masked(masked, session, box, cellWidth, cellHeight, cornersX, cornersY,
+                                    cornersZ, widthFractions, heightFractions, inverseWidth, sink)) {
+                        return;
+                    }
+                    farlands$certified(session, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
+                            widthFractions, heightFractions, inverseWidth, sink);
+                    return;
+                }
             }
             if (density instanceof ExPrecisionSeparableDensity separable) {
                 farlands$separated(separable, box, cellWidth, cellHeight, cornersX, cornersY, cornersZ,
@@ -180,12 +184,10 @@ public final class ExPrecisionCellSampler {
             int cellHeight, int cornersX, int cornersY, boolean useProviders) {
         Binary1280[] corners = new Binary1280[cornersX * cornersY * cornersX];
         if (useProviders && density instanceof ExPrecisionSectionDensity provider) {
-            ExPrecisionSectionSession session = provider.openSession(box.originX(), box.originY(), box.originZ(),
+            ExPrecisionSectionSession session = provider.openExactSession(box.originX(), box.originY(), box.originZ(),
                     cellWidth, cellHeight);
             if (session != null) {
-                for (int slot = 0; slot < corners.length; slot++) {
-                    corners[slot] = session.exact(slot);
-                }
+                session.exactCorners(null, corners);
                 return corners;
             }
         }
@@ -284,22 +286,15 @@ public final class ExPrecisionCellSampler {
     /**
      * 会话路径：按角点区间整格认证，证不出就退回完整求值。
      *
-     * <p>
-     * 返回 {@code false} 表示密度这次不提供快判，调用方继续走原来那两档。返回 {@code true} 表示整段已经处理完：认证
-     * 成功的格交给 {@link ExPrecisionSink#acceptCell}，被拒或证不出的格用精确角点跑原 {@code fillCell}。
+     * <p>认证成功的格交给 {@link ExPrecisionSink#acceptCell}，被拒或证不出的格用精确角点插值。
      *
      * <p>
      * 预算是两道：每格最多 {@link #CERTIFY_ROUNDS} 轮，整段最多 {@code 4 * 角点数} 次推进。两道上限都在
      * {@link ExPrecisionSectionSession} 的「推进必有进展」前提下一同保证终止。
      */
-    private static boolean farlands$certified(ExPrecisionSectionDensity provider, SectionBox box, int cellWidth,
+    private static void farlands$certified(ExPrecisionSectionSession session, SectionBox box, int cellWidth,
             int cellHeight, int cornersX, int cornersY, int cornersZ, Binary1280[] widthFractions,
             Binary1280[] heightFractions, Binary1280 inverseWidth, ExPrecisionSink sink) {
-        ExPrecisionSectionSession session = provider.openSession(box.originX(), box.originY(), box.originZ(),
-                cellWidth, cellHeight);
-        if (session == null) {
-            return false;
-        }
         int cornerCount = cornersX * cornersY * cornersZ;
         int budget = 4 * cornerCount;
         int certifiedCells = 0;
@@ -312,6 +307,7 @@ public final class ExPrecisionCellSampler {
         int[] slots = new int[8];
         int cellsX = SECTION_SIZE / cellWidth;
         int cellsY = SECTION_SIZE / cellHeight;
+        boolean[] pending = session.batchesExactCorners() ? new boolean[cellsX * cellsY * cellsX] : null;
         for (int jc = 0; jc < cellsY; jc++) {
             for (int kc = 0; kc < cellsX; kc++) {
                 for (int ic = 0; ic < cellsX; ic++) {
@@ -383,6 +379,10 @@ public final class ExPrecisionCellSampler {
                         continue;
                     }
                     fallbackCells++;
+                    if (pending != null) {
+                        pending[(jc * cellsX + kc) * cellsX + ic] = true;
+                        continue;
+                    }
                     for (int c = 0; c < 8; c++) {
                         exactCalls++;
                         exactCorners[slots[c]] = session.exact(slots[c]);
@@ -392,8 +392,11 @@ public final class ExPrecisionCellSampler {
                 }
             }
         }
+        if (pending != null && fallbackCells != 0) {
+            exactCalls = farlands$fillPending(session, exactCorners, pending, fallbackCells, null, box, sink,
+                    cornersX, cornersY, cellWidth, cellHeight, widthFractions, heightFractions, inverseWidth);
+        }
         farlands$recordSection(certifiedCells, fallbackCells, boundsCalls, reveals, exactCalls);
-        return true;
     }
 
     /**
@@ -407,20 +410,16 @@ public final class ExPrecisionCellSampler {
      * sink 拒收某个已决体素时把它改回未决，而不是整段放弃：材料规则由 sink 定，本层不替它假设。
      *
      * <p>
-     * 先要掩码再开会话：掩码拒绝时不必付一次会话构造。
+     * 掩码与精确补齐可以使用同一份会话。
      */
-    private static boolean farlands$masked(ExPrecisionMaskDensity density, SectionBox box, int cellWidth,
+    private static boolean farlands$masked(ExPrecisionMaskDensity density, ExPrecisionSectionSession session,
+            SectionBox box, int cellWidth,
             int cellHeight, int cornersX, int cornersY, int cornersZ, Binary1280[] widthFractions,
             Binary1280[] heightFractions, Binary1280 inverseWidth, ExPrecisionSink sink) {
         int voxels = SECTION_SIZE * SECTION_SIZE * SECTION_SIZE;
         boolean[] decided = new boolean[voxels];
         boolean[] solid = new boolean[voxels];
-        if (!density.mask(box.originX(), box.originY(), box.originZ(), cellWidth, cellHeight, decided, solid)) {
-            return false;
-        }
-        ExPrecisionSectionSession session = density.openSession(box.originX(), box.originY(), box.originZ(),
-                cellWidth, cellHeight);
-        if (session == null) {
+        if (!density.mask(session, box.originX(), box.originY(), box.originZ(), cellWidth, cellHeight, decided, solid)) {
             return false;
         }
         long decidedVoxels = 0L;
@@ -441,34 +440,83 @@ public final class ExPrecisionCellSampler {
                 }
             }
         }
-        Binary1280[] exactCorners = new Binary1280[cornersX * cornersY * cornersZ];
         int cellsX = SECTION_SIZE / cellWidth;
         int cellsY = SECTION_SIZE / cellHeight;
-        long undecidedCells = 0L;
+        int cellCount = cellsX * cellsY * cellsX;
+        int undecidedCells = 0;
+        if (decidedVoxels == 0L) {
+            undecidedCells = cellCount;
+            Binary1280[] corners = new Binary1280[cornersX * cornersY * cornersZ];
+            session.exactCorners(null, corners);
+            farlands$fillExact(corners, box, cellWidth, cellHeight, cornersX, cornersY, sink, widthFractions,
+                    heightFractions, inverseWidth);
+        } else if (decidedVoxels < voxels) {
+            boolean[] pending = new boolean[cellCount];
+            for (int jc = 0; jc < cellsY; jc++) {
+                for (int kc = 0; kc < cellsX; kc++) {
+                    for (int ic = 0; ic < cellsX; ic++) {
+                        if (!farlands$cellDecided(decided, ic, jc, kc, cellWidth, cellHeight)) {
+                            pending[(jc * cellsX + kc) * cellsX + ic] = true;
+                            undecidedCells++;
+                        }
+                    }
+                }
+            }
+            Binary1280[] corners = new Binary1280[cornersX * cornersY * cornersZ];
+            farlands$fillPending(session, corners, pending, undecidedCells, decided, box, sink,
+                    cornersX, cornersY, cellWidth, cellHeight, widthFractions, heightFractions, inverseWidth);
+        }
+        farlands$recordMask(decidedVoxels, undecidedCells);
+        return true;
+    }
+
+    /** 收集未决格的角点，一次补值后仍按原顺序插值。 */
+    private static int farlands$fillPending(ExPrecisionSectionSession session, Binary1280[] corners,
+            boolean[] pending, int pendingCount, boolean[] decided, SectionBox box, ExPrecisionSink sink,
+            int cornersX, int cornersY, int cellWidth, int cellHeight, Binary1280[] widthFractions,
+            Binary1280[] heightFractions, Binary1280 inverseWidth) {
+        if (pendingCount == pending.length && decided == null) {
+            session.exactCorners(null, corners);
+            farlands$fillExact(corners, box, cellWidth, cellHeight, cornersX, cornersY, sink, widthFractions,
+                    heightFractions, inverseWidth);
+            return corners.length;
+        }
+        boolean[] wanted = new boolean[corners.length];
+        int cellsX = cornersX - 1;
+        int cellsY = cornersY - 1;
+        int count = 0;
         for (int jc = 0; jc < cellsY; jc++) {
             for (int kc = 0; kc < cellsX; kc++) {
                 for (int ic = 0; ic < cellsX; ic++) {
-                    if (farlands$cellDecided(decided, ic, jc, kc, cellWidth, cellHeight)) {
+                    if (!pending[(jc * cellsX + kc) * cellsX + ic]) {
                         continue;
                     }
-                    undecidedCells++;
                     for (int di = 0; di <= 1; di++) {
                         for (int dj = 0; dj <= 1; dj++) {
                             for (int dk = 0; dk <= 1; dk++) {
-                                int slot = ((ic + di) * cornersY + (jc + dj)) * cornersZ + (kc + dk);
-                                if (exactCorners[slot] == null) {
-                                    exactCorners[slot] = session.exact(slot);
+                                int slot = ((ic + di) * cornersY + (jc + dj)) * cornersX + kc + dk;
+                                if (!wanted[slot]) {
+                                    wanted[slot] = true;
+                                    count++;
                                 }
                             }
                         }
                     }
-                    farlands$fillCell(exactCorners, ic, jc, kc, cornersY, cornersZ, cellWidth, cellHeight, box,
-                            sink, widthFractions, heightFractions, inverseWidth, decided);
                 }
             }
         }
-        farlands$recordMask(decidedVoxels, undecidedCells);
-        return true;
+        session.exactCorners(wanted, corners);
+        for (int jc = 0; jc < cellsY; jc++) {
+            for (int kc = 0; kc < cellsX; kc++) {
+                for (int ic = 0; ic < cellsX; ic++) {
+                    if (pending[(jc * cellsX + kc) * cellsX + ic]) {
+                        farlands$fillCell(corners, ic, jc, kc, cornersY, cornersX, cellWidth, cellHeight, box, sink,
+                                widthFractions, heightFractions, inverseWidth, decided);
+                    }
+                }
+            }
+        }
+        return count;
     }
 
     /** 该格的体素是否全部已决。 */
@@ -490,6 +538,9 @@ public final class ExPrecisionCellSampler {
 
     /** 临时读数，用完删除：掩码路径的累计量，每 64 段打一行。 */
     private static void farlands$recordMask(long decidedVoxels, long undecidedCells) {
+        if (!FarlandsConfig.logStageMetrics) {
+            return;
+        }
         long[] snapshot;
         synchronized (ExPrecisionCellSampler.class) {
             MASK_SECTIONS++;
@@ -514,6 +565,9 @@ public final class ExPrecisionCellSampler {
      * {@code exact} 等于 {@code fallback} 乘八，{@code reveals} 不超过段数乘每段预算。
      */
     private static void farlands$recordSection(int certified, int fallback, long bounds, long reveals, long exact) {
+        if (!FarlandsConfig.logStageMetrics) {
+            return;
+        }
         long[] snapshot;
         synchronized (ExPrecisionCellSampler.class) {
             SECTIONS++;
@@ -550,6 +604,12 @@ public final class ExPrecisionCellSampler {
             Binary1280[] heightFractions, Binary1280 inverseWidth, ExPrecisionSink sink) {
         int count = cornersX * cornersY * cornersZ;
         Binary1280[] remaining = new Binary1280[count];
+        boolean batched = false;
+        if (density instanceof ExPrecisionSectionDensity provider) {
+            ExPrecisionSectionSession session = provider.openExactSession(box.originX(), box.originY(), box.originZ(),
+                    cellWidth, cellHeight);
+            batched = session != null && session.exactRemaining(remaining);
+        }
         Binary1280[] lowBounds = new Binary1280[count];
         Binary1280[] highBounds = new Binary1280[count];
         boolean[] usable = new boolean[count];
@@ -561,7 +621,7 @@ public final class ExPrecisionCellSampler {
                 for (int k = 0; k < cornersZ; k++) {
                     Int1024 z = box.originZ().add(Int1024.of((long) k * cellWidth));
                     int slot = (i * cornersY + j) * cornersZ + k;
-                    Binary1280 base = density.computeRemaining(x, y, z);
+                    Binary1280 base = batched ? remaining[slot] : density.computeRemaining(x, y, z);
                     remaining[slot] = base;
                     density.combineBounds(base, y, bounds);
                     lowBounds[slot] = bounds[0];
@@ -706,16 +766,26 @@ public final class ExPrecisionCellSampler {
     private static void farlands$writeRow(Binary1280 valueZ0, Binary1280 valueZ1, Binary1280 inverseWidth,
             int cellWidth, SectionBox box, ExPrecisionSink sink, int localX, int localY, int baseZ,
             boolean[] decided) {
+        int last = cellWidth - 1;
+        if (decided != null) {
+            int row = (localX << 8) | (localY << 4) | baseZ;
+            while (last >= 0 && decided[row + last]) {
+                last--;
+            }
+            if (last < 0) {
+                return;
+            }
+        }
         Int1024 x = box.x(localX);
         Int1024 y = box.y(localY);
         Binary1280 step = valueZ1.subtract(valueZ0).multiply(inverseWidth);
         Binary1280 value = valueZ0;
-        for (int lz = 0; lz < cellWidth; lz++) {
+        for (int lz = 0; lz <= last; lz++) {
             // 已决位置也要递推，否则同一行后面的精确值会变。
             if (decided == null || !decided[(localX << 8) | (localY << 4) | (baseZ + lz)]) {
                 sink.accept(x, y, box.z(baseZ + lz), value);
             }
-            if (lz != cellWidth - 1) {
+            if (lz != last) {
                 value = value.add(step);
             }
         }
