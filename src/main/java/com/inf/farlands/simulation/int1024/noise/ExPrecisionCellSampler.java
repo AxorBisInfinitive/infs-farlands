@@ -124,6 +124,10 @@ public final class ExPrecisionCellSampler {
     private static long MASK_DECIDED;
     private static long MASK_UNDECIDED_CELLS;
 
+    /** 临时读数，用完删除：走到可分解档的段数，其中有多少段由批求值接管。 */
+    private static long BATCH_SECTIONS;
+    private static long BATCH_FALLBACKS;
+
     private ExPrecisionCellSampler() {
     }
 
@@ -488,6 +492,24 @@ public final class ExPrecisionCellSampler {
         return true;
     }
 
+    /** 临时读数，用完删除：批求值走没走通，每 64 段打一行。 */
+    private static void farlands$recordBatch(boolean taken) {
+        long[] snapshot;
+        synchronized (ExPrecisionCellSampler.class) {
+            BATCH_SECTIONS++;
+            if (!taken) {
+                BATCH_FALLBACKS++;
+            }
+            if (BATCH_SECTIONS % REPORT_EVERY != 0L) {
+                return;
+            }
+            snapshot = new long[] { BATCH_SECTIONS, BATCH_FALLBACKS };
+        }
+        if (FarlandsConfig.logStageMetrics) {
+            InfsFarlands.LOGGER.info("FLSIMEXB secs={} fallbacks={}", snapshot[0], snapshot[1]);
+        }
+    }
+
     /** 临时读数，用完删除：掩码路径的累计量，每 64 段打一行。 */
     private static void farlands$recordMask(long decidedVoxels, long undecidedCells) {
         long[] snapshot;
@@ -554,6 +576,10 @@ public final class ExPrecisionCellSampler {
         Binary1280[] highBounds = new Binary1280[count];
         boolean[] usable = new boolean[count];
         Binary1280[] bounds = new Binary1280[2];
+        // 批求值把同一列 X 的乘积提出来共用。返回 null 表示这一次不接管，逐角点求值不变。
+        Binary1280[] batch = density instanceof ExPrecisionRemainingBatch candidate
+                ? candidate.remainingBatch(box, cellWidth, cellHeight)
+                : null;
         for (int i = 0; i < cornersX; i++) {
             Int1024 x = box.originX().add(Int1024.of((long) i * cellWidth));
             for (int j = 0; j < cornersY; j++) {
@@ -561,7 +587,7 @@ public final class ExPrecisionCellSampler {
                 for (int k = 0; k < cornersZ; k++) {
                     Int1024 z = box.originZ().add(Int1024.of((long) k * cellWidth));
                     int slot = (i * cornersY + j) * cornersZ + k;
-                    Binary1280 base = density.computeRemaining(x, y, z);
+                    Binary1280 base = batch == null ? density.computeRemaining(x, y, z) : batch[slot];
                     remaining[slot] = base;
                     density.combineBounds(base, y, bounds);
                     lowBounds[slot] = bounds[0];
@@ -570,6 +596,7 @@ public final class ExPrecisionCellSampler {
                 }
             }
         }
+        farlands$recordBatch(batch != null);
         Binary1280[] parts = new Binary1280[cornersX * cornersZ];
         Binary1280[] exact = null;
         int cellsX = SECTION_SIZE / cellWidth;
